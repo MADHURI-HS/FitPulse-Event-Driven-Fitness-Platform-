@@ -4,7 +4,22 @@
 
 A **microservices-based fitness tracking application** built with Spring Boot, Spring Cloud, React, MongoDB, MySQL, RabbitMQ and Google Gemini.
 
-Users register and log in with JWT authentication, log fitness activities, and receive an AI-generated recommendation for each activity. Activity tracking is decoupled from the AI analysis with RabbitMQ, so saving an activity never waits for Gemini and a Gemini outage never loses data.
+Users register and log in with JWT authentication, log fitness activities, and receive an AI-generated recommendation for each activity. Activity tracking is decoupled from the AI analysis with RabbitMQ, so saving an activity never waits for Gemini, and a Gemini outage never loses the activity (failed AI jobs are retried, then dead-lettered for inspection).
+
+---
+
+## 🎯 Problem this project solves
+
+Logging a workout should feel instant, but the useful part of a fitness app, a personalised AI analysis, depends on an external LLM that can be slow, rate limited or down. If the API did everything in one request, users would wait up to the Gemini timeout (30 s here) for every save, and a quota error could mean a lost activity.
+
+FitPulse solves that by separating the two jobs:
+
+1. **Saving never waits for the AI.** The Activity Service stores the activity in MongoDB and publishes an event to RabbitMQ. The request returns immediately, and the AI Service produces the recommendation afterwards.
+2. **AI failures do not lose work.** The consumer makes up to 3 attempts with exponential backoff (2 s, then 4 s). A message that still fails is dead-lettered to `activity.dlq` instead of disappearing. The screenshot at the end of this README shows a real quota failure handled this way.
+3. **Duplicate deliveries are harmless.** RabbitMQ delivers at least once, so the same message can arrive twice. A unique index on `activityId` plus duplicate-key handling guarantees one recommendation per activity, even if two copies are processed concurrently.
+4. **Security is enforced once, at the edge, and users only see their own data.** The gateway validates the JWT and sets `X-User-ID` itself (overwriting anything a client sends). Downstream services compare that ID with the owner of the requested activity, recommendation or profile and return `403` otherwise.
+
+In short: a responsive workout log, with AI analysis that arrives asynchronously, survives outages, and never shows one user's data to another.
 
 ---
 
@@ -247,6 +262,20 @@ message is retried with backoff, and then dead-lettered to `activity.dlq` instea
 The `x-death` header records where it failed (`activity.queue`, reason `rejected`):
 
 ![A dead-lettered activity message in RabbitMQ](docs/dlq-demo.png)
+
+---
+
+## 📚 What I learned
+
+* **Decoupling with a message broker changes how you design.** Splitting "save" from "analyse" made the system more resilient, but the client now has to cope with eventual consistency: `GET /api/recommendations/activity/{id}` returns `404` until the AI Service has finished.
+* **Retries, dead-letter queues and idempotency go together.** Retrying is only safe when the consumer is idempotent. I learned to separate failures that should retry (network errors, timeouts and HTTP errors such as an exhausted Gemini quota) from malformed model output, which stores a safe default instead of retrying forever.
+* **At-least-once delivery means duplicates will happen.** Relying on a check-then-insert is not enough under concurrency. The unique index is the real guarantee, and the code handles the duplicate-key error.
+* **Never trust identity headers from the client.** Downstream services trust `X-User-ID`, so the gateway must overwrite any client-supplied value, and the services must not be exposed publicly. I wrote tests for the spoofed-header case.
+* **Filter order matters in the gateway.** Browser CORS preflight requests carry no token, so the CORS filter has to run before the JWT filter. I fixed a real preflight failure and added regression tests, including one that guarantees the filter order.
+* **Keep secrets out of the Config Server.** The Config Server serves its files over HTTP, so secrets come from each service's own environment, and each service gets only the ones it needs. The Gemini key is sent in a header, not in the URL.
+* **Microservices bring operational overhead.** Eureka, the Config Server and startup ordering mean services can start before their configuration is available (Docker restarts them until it is). Six services for this feature set also taught me to ask what each piece actually buys.
+* **Distributed writes can silently diverge.** Saving to MongoDB and then publishing to RabbitMQ are two separate steps. If the broker is down, the activity is saved but never analysed. A transactional outbox is the proper fix, and I documented the gap instead of hiding it.
+* **Know what your tests do not cover.** The 35 unit tests use mocks, so DLQ routing, retries and the unique index are not yet tested against a real RabbitMQ and MongoDB. Testcontainers is the next step.
 
 ---
 
